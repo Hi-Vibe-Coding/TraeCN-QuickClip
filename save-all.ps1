@@ -11,6 +11,48 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+Add-Type -AssemblyName PresentationCore
+
+# ---- 保存格式开关：默认 JPG，可切 PNG（%LOCALAPPDATA%\QuickClip\format.txt 内容写 JPG 或 PNG） ----
+$fmtFile = Join-Path $env:LOCALAPPDATA "QuickClip\format.txt"
+$fmt = "JPG"
+if (Test-Path -LiteralPath $fmtFile) {
+    $v = ((Get-Content -LiteralPath $fmtFile -Raw).Trim().ToUpper())
+    if ($v -eq "PNG") { $fmt = "PNG" }
+    elseif ($v -eq "JPG" -or $v -eq "JPEG") { $fmt = "JPG" }
+}
+$ext = if ($fmt -eq "PNG") { ".png" } else { ".jpg" }
+
+function Save-ClipImage([System.Windows.Media.Imaging.BitmapSource]$img, [string]$path) {
+    if ($fmt -eq "PNG") {
+        $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+        $frame   = [System.Windows.Media.Imaging.BitmapFrame]::Create($img)
+    } else {
+        # JPG 不支持透明通道，先转成不透明 Bgr32（丢弃 alpha）
+        $conv = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap($img, [System.Windows.Media.PixelFormats]::Bgr32, $null, 0)
+        $encoder = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder
+        $encoder.QualityLevel = 90
+        $frame = [System.Windows.Media.Imaging.BitmapFrame]::Create($conv)
+    }
+    $encoder.Frames.Add($frame)
+    $stream = [System.IO.File]::Create($path)
+    try { $encoder.Save($stream) } finally { $stream.Close() }
+}
+
+function Load-Png([string]$path) {
+    $fs = [System.IO.File]::OpenRead($path)
+    try {
+        $decoder = New-Object System.Windows.Media.Imaging.PngBitmapDecoder(
+            $fs,
+            [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
+            [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+        return $decoder.Frames[0]
+    }
+    finally {
+        $fs.Close()
+    }
+}
+
 $staging = Join-Path $env:LOCALAPPDATA "QuickClip\staging"
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -39,19 +81,15 @@ if ($files.Count -eq 0) {
     if ($null -ne $img) {
         # 剪贴板里有图，直接保存单张
         $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-        $name  = "图片_${stamp}-01.png"
+        $name  = "图片_${stamp}-01$ext"
         $dest  = Join-Path $OutDir $name
         $j = 2
         while (Test-Path -LiteralPath $dest) {
-            $name = "图片_${stamp}-01_$j.png"
+            $name = "图片_${stamp}-01_${j}$ext"
             $dest = Join-Path $OutDir $name
             $j++
         }
-        $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
-        $frame   = [System.Windows.Media.Imaging.BitmapFrame]::Create($img)
-        $encoder.Frames.Add($frame)
-        $stream  = [System.IO.File]::Create($dest)
-        try { $encoder.Save($stream) } finally { $stream.Close() }
+        Save-ClipImage $img $dest
         try { [System.Windows.Clipboard]::Clear() } catch { }
         exit 0
     }
@@ -66,15 +104,21 @@ $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $count = 0
 foreach ($f in $files) {
     $count++
-    $name = "图片_${stamp}-{0:d2}.png" -f $count
+    $name = ("图片_{0}-{1:d2}{2}" -f $stamp, $count, $ext)
     $dest = Join-Path $OutDir $name
     $j = 2
     while (Test-Path -LiteralPath $dest) {
-        $name = "图片_${stamp}-{0:d2}_{1}.png" -f $count, $j
+        $name = ("图片_{0}-{1:d2}_{2}{3}" -f $stamp, $count, $j, $ext)
         $dest = Join-Path $OutDir $name
         $j++
     }
-    Move-Item -LiteralPath $f.FullName -Destination $dest
+    if ($fmt -eq "PNG") {
+        Move-Item -LiteralPath $f.FullName -Destination $dest
+    } else {
+        $src = Load-Png $f.FullName
+        Save-ClipImage $src $dest
+        Remove-Item -LiteralPath $f.FullName -Force
+    }
 }
 
 # 批量保存后清空剪贴板，避免最后一张残留导致重复
